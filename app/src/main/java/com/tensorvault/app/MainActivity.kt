@@ -1184,4 +1184,212 @@ class MainActivity : AppCompatActivity() {
             ensureNoMedia(d)
         }
 
-        @Jav
+        @JavascriptInterface
+        fun fsIsDir(rootPath: String, relPath: String): Boolean {
+            if (rootPath == CLOUD_ROOT) {
+                return CloudSyncHelper.davExists(cloudBaseUrl(), relPath, true, cloudUser(), cloudPass(), cacheDir)
+            }
+            val d = resolveSafeChild(File(rootPath), relPath) ?: return false
+            return d.exists() && d.isDirectory
+        }
+
+        @JavascriptInterface
+        fun fsIsFile(rootPath: String, relPath: String): Boolean {
+            if (rootPath == CLOUD_ROOT) {
+                return CloudSyncHelper.davExists(cloudBaseUrl(), relPath, false, cloudUser(), cloudPass(), cacheDir)
+            }
+            val f = resolveSafeChild(File(rootPath), relPath) ?: return false
+            return f.exists() && f.isFile
+        }
+
+        @JavascriptInterface
+        fun fsLastModified(rootPath: String, relPath: String): Long {
+            if (rootPath == CLOUD_ROOT) return System.currentTimeMillis()
+            return resolveSafeChild(File(rootPath), relPath)?.lastModified() ?: System.currentTimeMillis()
+        }
+
+        @JavascriptInterface
+        fun fsListDir(rootPath: String, relPath: String): String {
+            val arr = JSONArray()
+            if (rootPath == CLOUD_ROOT) {
+                CloudSyncHelper.davListDir(cloudBaseUrl(), relPath, cloudUser(), cloudPass()).forEach { it ->
+                    arr.put(JSONObject().apply {
+                        put("name", it.name)
+                        put("kind", if (it.isDir) "directory" else "file")
+                    })
+                }
+                return arr.toString()
+            }
+            val d = resolveSafeChild(File(rootPath), relPath) ?: return "[]"
+            d.listFiles()?.forEach { f ->
+                if (f.name == ".nomedia") return@forEach
+                arr.put(JSONObject().apply {
+                    put("name", f.name)
+                    put("kind", if (f.isDirectory) "directory" else "file")
+                })
+            }
+            return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun fsDelete(rootPath: String, relPath: String) {
+            if (rootPath == CLOUD_ROOT) {
+                CloudSyncHelper.davDelete(cloudBaseUrl(), relPath, cloudUser(), cloudPass(), cacheDir)
+                return
+            }
+            resolveSafeChild(File(rootPath), relPath)?.delete()
+        }
+
+        @JavascriptInterface
+        fun fsBeginWrite(rootPath: String, relPath: String): String {
+            val token = UUID.randomUUID().toString()
+            if (rootPath == CLOUD_ROOT) {
+                writeSessions[token] = WriteTarget(isCloud = true, relPath = relPath, cloudOut = ByteArrayOutputStream())
+                return token
+            }
+            val f = resolveSafeChild(File(rootPath), relPath) ?: return ""
+            f.parentFile?.let { p -> if (!p.exists()) p.mkdirs(); ensureNoMedia(p) }
+            writeSessions[token] = WriteTarget(isCloud = false, relPath = relPath, localOut = FileOutputStream(f, false))
+            return token
+        }
+
+        @JavascriptInterface
+        fun fsAppendText(token: String, chunk: String) {
+            val wt = writeSessions[token] ?: return
+            val bytes = chunk.toByteArray(Charsets.UTF_8)
+            wt.localOut?.write(bytes)
+            wt.cloudOut?.write(bytes)
+        }
+
+        @JavascriptInterface
+        fun fsAppendBase64(token: String, b64Chunk: String) {
+            val wt = writeSessions[token] ?: return
+            val bytes = Base64.decode(b64Chunk, Base64.DEFAULT)
+            wt.localOut?.write(bytes)
+            wt.cloudOut?.write(bytes)
+        }
+
+        @JavascriptInterface
+        fun fsFinishWrite(token: String): Boolean {
+            val wt = writeSessions.remove(token) ?: return false
+            if (wt.isCloud) {
+                val data = wt.cloudOut?.toByteArray() ?: return false
+                return CloudSyncHelper.davPut(
+                    baseUrl = cloudBaseUrl(),
+                    relPath = wt.relPath,
+                    plainBytes = data,
+                    user = cloudUser(),
+                    pass = cloudPass(),
+                    encPass = cloudEnc(),
+                    cacheDir = cacheDir
+                )
+            }
+            wt.localOut?.close()
+            return true
+        }
+
+        @JavascriptInterface
+        fun copyText(text: String) {
+            runOnUiThread {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Prompt", text))
+            }
+        }
+
+        @JavascriptInterface
+        fun saveExportHidden(filename: String, b64: String) {
+            try {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                if (hasAllFilesAccess()) {
+                    val hiddenDir = getHiddenVaultDir()
+                    File(hiddenDir, filename).writeBytes(bytes)
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Tersimpan tersembunyi di Documents/.TensorVault/$filename", Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    val internal = File(filesDir, ".hidden_exports").apply { if (!exists()) mkdirs() }
+                    File(internal, filename).writeBytes(bytes)
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Disimpan di storage internal privat ($filename)", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@MainActivity, "Gagal simpan: ${e.message}", Toast.LENGTH_LONG).show() }
+            }
+        }
+
+        @JavascriptInterface
+        fun beginCloudUpload(): String {
+            val tok = UUID.randomUUID().toString()
+            cloudUploadSessions[tok] = ByteArrayOutputStream()
+            return tok
+        }
+
+        @JavascriptInterface
+        fun appendCloudUpload(token: String, b64Chunk: String) {
+            cloudUploadSessions[token]?.write(Base64.decode(b64Chunk, Base64.DEFAULT))
+        }
+
+        @JavascriptInterface
+        fun finishCloudUpload(token: String) {
+            val plain = cloudUploadSessions.remove(token)?.toByteArray() ?: return
+            val backupUrl = "${cloudBaseUrl()}.tvault"
+            Thread {
+                val res = CloudSyncHelper.uploadBackupFile(backupUrl, cloudUser(), cloudPass(), cloudEnc(), plain)
+                runOnUiThread {
+                    res.onSuccess {
+                        Toast.makeText(this@MainActivity, "☁ Backup terenkripsi sukses diupload ke Cloud!", Toast.LENGTH_LONG).show()
+                    }.onFailure { err ->
+                        Toast.makeText(this@MainActivity, "Upload Cloud gagal: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+        }
+
+        @JavascriptInterface
+        fun hasSharedFile(): Boolean = sharedUris.isNotEmpty() || localSharedFiles.isNotEmpty()
+
+        @JavascriptInterface
+        fun popSharedFile(): String? {
+            synchronized(localSharedFiles) {
+                if (localSharedFiles.isNotEmpty()) {
+                    val f = localSharedFiles.removeAt(0)
+                    return try {
+                        JSONObject().apply {
+                            put("name", f.name)
+                            put("mime", guessMime(f.name))
+                            put("b64", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
+                        }.toString()
+                    } catch (_: Exception) { null }
+                }
+            }
+            val uri = synchronized(sharedUris) {
+                if (sharedUris.isEmpty()) return null
+                sharedUris.removeAt(0)
+            }
+            return try {
+                val mime = contentResolver.getType(uri) ?: "image/png"
+                val name = queryFileName(uri) ?: "shared_${System.currentTimeMillis()}.png"
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+                JSONObject().apply {
+                    put("name", name)
+                    put("mime", mime)
+                    put("b64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                }.toString()
+            } catch (_: Exception) { null }
+        }
+    }
+
+    private fun queryFileName(uri: Uri): String? {
+        var name: String? = null
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx != -1 && c.moveToFirst()) name = c.getString(idx)
+        }
+        return name
+    }
+
+    private fun dp(value: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics
+    ).toInt()
+}
