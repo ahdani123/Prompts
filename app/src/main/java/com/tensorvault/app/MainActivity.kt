@@ -41,6 +41,7 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -149,7 +150,6 @@ class MainActivity : AppCompatActivity() {
                 ): WebResourceResponse? {
                     val url = request.url.toString()
 
-                    // 1. Streaming file dari Folder Lokal atau WebDAV Cloud Storage
                     if (url.startsWith("https://appassets.androidplatform.net/__vault_file__")) {
                         val root = request.url.getQueryParameter("root") ?: return null
                         val rel = request.url.getQueryParameter("rel") ?: return null
@@ -185,7 +185,6 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
 
-                    // 2. Streaming JSON hasil restore dari Cloud Backup (.tvault)
                     if (url.startsWith("https://appassets.androidplatform.net/__cloud_restore__")) {
                         val bytes = pendingCloudRestoreBytes ?: return null
                         pendingCloudRestoreBytes = null
@@ -252,7 +251,7 @@ class MainActivity : AppCompatActivity() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#CC192132"))
-                setStroke(dp(1), Color.parseColor("#3ED6FF"))
+                setStroke(dp(1), Color.parseColor("#3DDC97"))
             }
             visibility = View.GONE
             setOnClickListener { showVaultToolsDialog() }
@@ -320,9 +319,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /* =========================================================
-       CLOUD CONFIG HELPERS
-       ========================================================= */
     private fun cloudBaseUrl(): String =
         (prefs.getString("cloud_url", "https://app.koofr.net/dav/Koofr/PromptVault") ?: "")
             .trimEnd('/')
@@ -334,9 +330,6 @@ class MainActivity : AppCompatActivity() {
     private fun isCloudConfigured(): Boolean =
         cloudBaseUrl().isNotBlank() && cloudUser().isNotBlank() && cloudPass().isNotBlank()
 
-    /* =========================================================
-       SPLASH SCREEN
-       ========================================================= */
     private fun buildSplashView(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -353,7 +346,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
             }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(10) })
             addView(TextView(context).apply {
-                text = "Tensor.Art · Cloud & Hidden Storage"
+                text = "Cloud & Hidden Storage"
                 textSize = 13f
                 setTextColor(Color.parseColor("#3DDC97"))
                 gravity = Gravity.CENTER
@@ -381,9 +374,6 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    /* =========================================================
-       PASSWORD LOCK
-       ========================================================= */
     private lateinit var lockTitleTv: TextView
     private lateinit var lockSubTv: TextView
     private lateinit var passInput1: EditText
@@ -548,13 +538,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /* =========================================================
-       MENU 🔐 : CLOUD STORAGE, CACHE, HIDDEN FOLDER & PASSWORD
-       ========================================================= */
     private fun showVaultToolsDialog() {
-        val cacheMb = String.format("%.1f MB", CloudSyncHelper.getCacheSizeBytes(cacheDir) / (1024.0 * 1024.0))
+        val cacheMb = String.format(Locale.US, "%.1f MB", CloudSyncHelper.getCacheSizeBytes(cacheDir) / (1024.0 * 1024.0))
         val items = mutableListOf(
             "☁ Hubungkan Cloud Storage (Koofr WebDAV)",
+            "☁ Upload Gambar Lokal ke Cloud (Migrasi)",
             "🧹 Bersihkan Cache Cloud ($cacheMb)",
             "📂 Jelajahi Storage Tersembunyi (Impor PNG dari .folder)",
             "☁ Upload Backup 1-File (.tvault) ke Cloud",
@@ -576,12 +564,20 @@ class MainActivity : AppCompatActivity() {
                 val c = items[which]
                 when {
                     c.startsWith("☁ Hubungkan") -> connectCloudAsPrimaryStorage(fromPicker = false)
+                    c.startsWith("☁ Upload Gambar") -> {
+                        if (!isCloudConfigured()) {
+                            showCloudSettingsDialog()
+                        } else {
+                            Toast.makeText(this, "Memeriksa & mengupload gambar lokal ke Cloud…", Toast.LENGTH_SHORT).show()
+                            webView.evaluateJavascript("window._migrateToAndroidCloud && window._migrateToAndroidCloud();", null)
+                        }
+                    }
                     c.startsWith("🧹") -> {
                         val n = CloudSyncHelper.clearCache(cacheDir)
                         Toast.makeText(this, "Cache dihapus ($n file). Memori HP lega, file tetap aman di Cloud!", Toast.LENGTH_LONG).show()
                     }
                     c.startsWith("📂") -> ensureAllFilesThenBrowse(pickFolderMode = false)
-                    c.startsWith("☁ Upload") -> triggerCloudUpload()
+                    c.startsWith("☁ Upload Backup") -> triggerCloudUpload()
                     c.startsWith("☁ Restore") -> triggerCloudRestore()
                     c.startsWith("⚙") -> showCloudSettingsDialog()
                     c.startsWith("🔑") || c.startsWith("🛡") -> showChangePasswordDialog()
@@ -610,9 +606,9 @@ class MainActivity : AppCompatActivity() {
         }
         Toast.makeText(this, "Menyambungkan ke Cloud Storage…", Toast.LENGTH_SHORT).show()
         Thread {
-            val ok = CloudSyncHelper.davMkcol(cloudBaseUrl(), "", cloudUser(), cloudPass())
+            val res = CloudSyncHelper.davConnectAndVerify(cloudBaseUrl(), cloudUser(), cloudPass())
             runOnUiThread {
-                if (ok) {
+                res.onSuccess {
                     prefs.edit().putString("connected_folder_path", CLOUD_ROOT).apply()
                     if (fromPicker) {
                         webView.evaluateJavascript(
@@ -625,12 +621,12 @@ class MainActivity : AppCompatActivity() {
                             null
                         )
                     }
-                    Toast.makeText(this, "☁ Terhubung ke Cloud Storage!", Toast.LENGTH_SHORT).show()
-                } else {
+                    Toast.makeText(this, "☁ Terhubung ke Cloud! Jika gambar lama belum tampil, pilih '☁ Upload Gambar Lokal ke Cloud' di menu 🔐.", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
                     if (fromPicker) {
                         webView.evaluateJavascript("window._rejectAndroidDirPick && window._rejectAndroidDirPick('Gagal akses WebDAV');", null)
                     }
-                    Toast.makeText(this, "Gagal terhubung ke WebDAV. Cek URL, Email, dan App Password!", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Gagal WebDAV: ${err.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
@@ -675,7 +671,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(10), dp(20), dp(6))
         }
         val urlEd = EditText(this).apply {
-            hint = "URL Folder WebDAV (mis. https://app.koofr.net/dav/Koofr/PromptVault)"
+            hint = "URL Folder WebDAV (https://app.koofr.net/dav/Koofr/PromptVault)"
             setText(cloudBaseUrl())
         }
         val userEd = EditText(this).apply {
@@ -688,7 +684,7 @@ class MainActivity : AppCompatActivity() {
             setText(cloudPass())
         }
         val encEd = EditText(this).apply {
-            hint = "Password Enkripsi AES-256 (disarankan isi agar kebal sensor)"
+            hint = "Password Enkripsi AES-256 (opsional, disarankan)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setText(cloudEnc())
         }
@@ -745,9 +741,6 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    /* =========================================================
-       STORAGE TERSEMBUNYI & FOLDER PICKER (CLOUD + LOKAL)
-       ========================================================= */
     private fun getDefaultRootDir(): File = Environment.getExternalStorageDirectory()
 
     private fun getHiddenVaultDir(): File {
@@ -828,7 +821,7 @@ class MainActivity : AppCompatActivity() {
             }
             AlertDialog.Builder(this)
                 .setTitle("Izin Akses Storage Lokal")
-                .setMessage("Aktifkan 'All files access' untuk membaca/menulis folder tersembunyi lokal (.folder). Jika kamu hanya pakai Cloud Storage, tidak perlu izin ini.")
+                .setMessage("Aktifkan 'All files access' untuk membaca/menulis folder tersembunyi lokal (.folder).")
                 .setPositiveButton("Buka Pengaturan") { _, _ -> requestAllFilesPermission() }
                 .setNegativeButton("Batal", null)
                 .show()
@@ -918,9 +911,6 @@ class MainActivity : AppCompatActivity() {
         else -> "image/jpeg"
     }
 
-    /* =========================================================
-       SHARE INTENT & JS SHIM
-       ========================================================= */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
@@ -968,9 +958,7 @@ class MainActivity : AppCompatActivity() {
                       async write(data) {
                         if (typeof data === 'string') {
                           const CHUNK = 200000;
-                          for (let i = 0; i < data.length; i += CHUNK) {
-                            AndroidBridge.fsAppendText(token, data.slice(i, i + CHUNK));
-                          }
+                          for (let i = 0; i < data.length; i += CHUNK) AndroidBridge.fsAppendText(token, data.slice(i, i + CHUNK));
                         } else if (data instanceof Blob) {
                           const b64 = await new Promise((res, rej) => {
                             const rd = new FileReader();
@@ -979,9 +967,7 @@ class MainActivity : AppCompatActivity() {
                             rd.readAsDataURL(data);
                           });
                           const CHUNK = 262144;
-                          for (let i = 0; i < b64.length; i += CHUNK) {
-                            AndroidBridge.fsAppendBase64(token, b64.slice(i, i + CHUNK));
-                          }
+                          for (let i = 0; i < b64.length; i += CHUNK) AndroidBridge.fsAppendBase64(token, b64.slice(i, i + CHUNK));
                         }
                       },
                       async close() {
@@ -1004,18 +990,13 @@ class MainActivity : AppCompatActivity() {
                   async requestPermission() { return 'granted'; },
                   async getDirectoryHandle(name, opts) {
                     const nextRel = relDir ? (relDir + '/' + name) : name;
-                    if (opts && opts.create) {
-                      AndroidBridge.fsMkdir(rootPath, nextRel);
-                    } else if (!AndroidBridge.fsIsDir(rootPath, nextRel)) {
-                      throw new DOMException('Dir not found', 'NotFoundError');
-                    }
+                    if (opts && opts.create) AndroidBridge.fsMkdir(rootPath, nextRel);
+                    else if (!AndroidBridge.fsIsDir(rootPath, nextRel)) throw new DOMException('Dir not found', 'NotFoundError');
                     return makeDirHandle(rootPath, nextRel, name);
                   },
                   async getFileHandle(name, opts) {
                     const nextRel = relDir ? (relDir + '/' + name) : name;
-                    if (!(opts && opts.create) && !AndroidBridge.fsIsFile(rootPath, nextRel)) {
-                      throw new DOMException('File not found', 'NotFoundError');
-                    }
+                    if (!(opts && opts.create) && !AndroidBridge.fsIsFile(rootPath, nextRel)) throw new DOMException('File not found', 'NotFoundError');
                     return makeFileHandle(rootPath, nextRel, name);
                   },
                   async removeEntry(name) {
@@ -1030,6 +1011,27 @@ class MainActivity : AppCompatActivity() {
                       else yield [it.name, makeFileHandle(rootPath, nextRel, it.name)];
                     }
                   }
+                };
+              }
+
+              // Fast parallel fetch untuk resolveSrc di mode Cloud (tanpa antre PROPFIND)
+              if (typeof resolveSrc === 'function') {
+                const origResolveSrc = resolveSrc;
+                resolveSrc = async function(path) {
+                  if (!path || path.startsWith('data:') || path.startsWith('blob:')) return path || '';
+                  if (urlCache.has(path)) return urlCache.get(path);
+                  if (dirHandle && dirHandle._rootPath === 'webdav://cloud') {
+                    try {
+                      const url = 'https://appassets.androidplatform.net/__vault_file__?root=webdav%3A%2F%2Fcloud&rel=' + encodeURIComponent(path);
+                      const res = await fetch(url);
+                      if (!res.ok) return '';
+                      const blob = await res.blob();
+                      const objUrl = URL.createObjectURL(blob);
+                      urlCache.set(path, objUrl);
+                      return objUrl;
+                    } catch (_) { return ''; }
+                  }
+                  return origResolveSrc(path);
                 };
               }
 
@@ -1077,12 +1079,63 @@ class MainActivity : AppCompatActivity() {
                 if (typeof renderAll === 'function') renderAll();
               };
 
+              // Migrasi / upload gambar lama (data: atau folder lokal .TensorVault) ke Koofr Cloud
+              window._migrateToAndroidCloud = async function() {
+                if (!dirHandle || dirHandle._rootPath !== 'webdav://cloud') {
+                  await window._connectAndroidCloudDirect();
+                }
+                let uploaded = 0, skipped = 0;
+                for (const e of entries) {
+                  if (!e.images || !e.images.length) continue;
+                  let changed = false;
+                  for (let i = 0; i < e.images.length; i++) {
+                    const p = e.images[i];
+                    if (p.startsWith('data:')) {
+                      try {
+                        const blob = await (await fetch(p)).blob();
+                        const ext = blob.type === 'image/png' ? 'png' : (blob.type === 'image/webp' ? 'webp' : 'jpg');
+                        const g = (typeof cleanGender === 'function' ? cleanGender(e.gender) : '') || 'girl';
+                        const folder = (typeof genderToFolder === 'function') ? genderToFolder(g) : 'images';
+                        const slug = (typeof sanitizeSlug === 'function') ? sanitizeSlug(e.title || e.id) : e.id;
+                        const name = (typeof uniqueImageName === 'function') ? await uniqueImageName(slug, ext, folder) : (e.id + '-' + (i + 1) + '.' + ext);
+                        const newPath = await writeImage(blob, name, folder);
+                        e.images[i] = newPath;
+                        changed = true; uploaded++;
+                      } catch (_) { skipped++; }
+                    } else if (p.startsWith('images/')) {
+                      const onCloud = AndroidBridge.fsIsFile('webdav://cloud', p);
+                      if (!onCloud) {
+                        const b64 = AndroidBridge.fsLocalFallbackBase64(p);
+                        if (b64) {
+                          try {
+                            const bin = atob(b64);
+                            const u8 = new Uint8Array(bin.length);
+                            for (let k = 0; k < bin.length; k++) u8[k] = bin.charCodeAt(k);
+                            const tok = AndroidBridge.fsBeginWrite('webdav://cloud', p);
+                            const CHUNK = 262144;
+                            for (let k = 0; k < b64.length; k += CHUNK) AndroidBridge.fsAppendBase64(tok, b64.slice(k, k + CHUNK));
+                            if (AndroidBridge.fsFinishWrite(tok)) uploaded++; else skipped++;
+                          } catch (_) { skipped++; }
+                        } else skipped++;
+                      }
+                    }
+                  }
+                  if (changed) {
+                    e.updatedAt = Date.now();
+                    await idb.put('entries', e);
+                  }
+                }
+                if (typeof writeVaultJson === 'function') await writeVaultJson();
+                if (typeof urlCache !== 'undefined') urlCache.clear();
+                if (typeof renderAll === 'function') renderAll();
+                if (typeof toast === 'function') toast('Upload selesai: ' + uploaded + ' gambar masuk ke Cloud' + (skipped ? ' (' + skipped + ' dilewati)' : ''));
+              };
+
               const initialSavedPath = ${JSONObject.quote(savedPath)};
               if (initialSavedPath && AndroidBridge.fsDirExists(initialSavedPath)) {
                 const folderName = initialSavedPath === 'webdav://cloud' ? 'Koofr Cloud' : (initialSavedPath.split('/').pop() || 'Vault');
                 const h = makeDirHandle(initialSavedPath, '', folderName);
-                savedHandle = h;
-                dirHandle = h;
+                savedHandle = h; dirHandle = h;
                 if (typeof syncAndEnsureFolder === 'function') {
                   syncAndEnsureFolder().then(() => {
                     if (typeof updateFolderUI === 'function') updateFolderUI();
@@ -1203,6 +1256,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun fsLocalFallbackBase64(relPath: String): String {
+            if (!hasAllFilesAccess()) return ""
+            return try {
+                val f = resolveSafeChild(getHiddenVaultDir(), relPath) ?: return ""
+                if (f.exists() && f.isFile) Base64.encodeToString(f.readBytes(), Base64.NO_WRAP) else ""
+            } catch (_: Exception) { "" }
+        }
+
+        @JavascriptInterface
         fun fsLastModified(rootPath: String, relPath: String): Long {
             if (rootPath == CLOUD_ROOT) return System.currentTimeMillis()
             return resolveSafeChild(File(rootPath), relPath)?.lastModified() ?: System.currentTimeMillis()
@@ -1212,10 +1274,10 @@ class MainActivity : AppCompatActivity() {
         fun fsListDir(rootPath: String, relPath: String): String {
             val arr = JSONArray()
             if (rootPath == CLOUD_ROOT) {
-                CloudSyncHelper.davListDir(cloudBaseUrl(), relPath, cloudUser(), cloudPass()).forEach { it ->
+                CloudSyncHelper.davListDir(cloudBaseUrl(), relPath, cloudUser(), cloudPass()).forEach { item ->
                     arr.put(JSONObject().apply {
-                        put("name", it.name)
-                        put("kind", if (it.isDir) "directory" else "file")
+                        put("name", item.name)
+                        put("kind", if (item.isDir) "directory" else "file")
                     })
                 }
                 return arr.toString()
