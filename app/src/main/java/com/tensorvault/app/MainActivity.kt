@@ -355,7 +355,7 @@ class MainActivity : AppCompatActivity() {
             addView(TextView(context).apply {
                 text = "Tensor.Art · Cloud & Hidden Storage"
                 textSize = 13f
-                setTextColor(Color.parseColor("#3ED6FF"))
+                setTextColor(Color.parseColor("#3DDC97"))
                 gravity = Gravity.CENTER
             }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(4) })
             addView(ProgressBar(context).apply { isIndeterminate = true }, LinearLayout.LayoutParams(dp(32), dp(32)).apply { topMargin = dp(26) })
