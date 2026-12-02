@@ -1,17 +1,43 @@
 package com.tensorvault.app
 
-import android.util.Base64
+import okhttp3.Credentials
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
+import java.io.File
+import java.io.StringReader
+import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
+data class DavEntry(val name: String, val isDir: Boolean)
+
 object CloudSyncHelper {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .build()
+
+    private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
+    private val XML_TYPE = "application/xml; charset=utf-8".toMediaType()
+    private val BIN_TYPE = "application/octet-stream".toMediaType()
+
+    private const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>"""
 
     private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
@@ -39,7 +65,7 @@ object CloudSyncHelper {
 
     fun decryptBytes(blob: ByteArray, password: String): ByteArray {
         require(blob.size > 35 && String(blob, 0, 7, Charsets.US_ASCII) == "TVAULT1") {
-            "Format file cloud tidak valid atau rusak"
+            "Format file cloud tidak valid atau password salah"
         }
         val salt = blob.copyOfRange(7, 23)
         val iv = blob.copyOfRange(23, 35)
@@ -51,8 +77,270 @@ object CloudSyncHelper {
         return cipher.doFinal(ciphertext)
     }
 
-    fun uploadWebDav(
-        fileUrl: String,
+    private fun isEncryptedPayload(bytes: ByteArray): Boolean {
+        return bytes.size > 35 && String(bytes, 0, 7, Charsets.US_ASCII) == "TVAULT1"
+    }
+
+    fun buildDavUrl(baseUrl: String, relPath: String, isDir: Boolean = false): String {
+        val cleanBase = baseUrl.trimEnd('/')
+        val cleanRel = relPath.trim('/')
+        if (cleanRel.isEmpty()) return if (isDir) "$cleanBase/" else cleanBase
+        val encoded = cleanRel.split('/').filter { it.isNotEmpty() }.joinToString("/") { seg ->
+            URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+        }
+        return if (isDir) "$cleanBase/$encoded/" else "$cleanBase/$encoded"
+    }
+
+    private fun cacheFileFor(cacheDir: File, relPath: String): File {
+        val clean = relPath.trimStart('/')
+        return File(File(cacheDir, "cloud_vfs"), clean)
+    }
+
+    fun clearCache(cacheDir: File): Int {
+        val dir = File(cacheDir, "cloud_vfs")
+        if (!dir.exists()) return 0
+        var count = 0
+        dir.walkBottomUp().forEach { f ->
+            if (f.isFile) count++
+            f.delete()
+        }
+        return count
+    }
+
+    fun getCacheSizeBytes(cacheDir: File): Long {
+        val dir = File(cacheDir, "cloud_vfs")
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    /* =========================================================
+       WEBDAV VFS (STORAGE LANGSUNG DI CLOUD)
+       ========================================================= */
+    fun davMkcol(baseUrl: String, relDir: String, user: String, pass: String): Boolean {
+        val auth = Credentials.basic(user, pass)
+        val segs = relDir.trim('/').split('/').filter { it.isNotEmpty() }
+        var curRel = ""
+        // Pastikan folder induk utama ada dulu
+        if (!mkcolSingle(buildDavUrl(baseUrl, "", true), auth)) return false
+        for (s in segs) {
+            curRel = if (curRel.isEmpty()) s else "$curRel/$s"
+            if (!mkcolSingle(buildDavUrl(baseUrl, curRel, true), auth)) return false
+        }
+        return true
+    }
+
+    private fun mkcolSingle(url: String, auth: String): Boolean {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .method("MKCOL", EMPTY_BODY)
+                .header("Authorization", auth)
+                .build()
+            client.newCall(req).execute().use { res ->
+                res.code in listOf(200, 201, 204, 301, 302, 405)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun davExists(
+        baseUrl: String,
+        relPath: String,
+        expectDir: Boolean,
+        user: String,
+        pass: String,
+        cacheDir: File
+    ): Boolean {
+        if (!expectDir) {
+            val cf = cacheFileFor(cacheDir, relPath)
+            if (cf.exists() && cf.length() > 0) return true
+        }
+        val auth = Credentials.basic(user, pass)
+        val url = buildDavUrl(baseUrl, relPath, expectDir)
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_TYPE))
+                .header("Authorization", auth)
+                .header("Depth", "0")
+                .build()
+            client.newCall(req).execute().use { res ->
+                res.code in listOf(200, 207)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun davPut(
+        baseUrl: String,
+        relPath: String,
+        plainBytes: ByteArray,
+        user: String,
+        pass: String,
+        encPass: String,
+        cacheDir: File
+    ): Boolean {
+        val parentRel = relPath.trim('/').substringBeforeLast('/', "")
+        davMkcol(baseUrl, parentRel, user, pass)
+
+        val payload = if (encPass.isNotBlank()) encryptBytes(plainBytes, encPass) else plainBytes
+        val auth = Credentials.basic(user, pass)
+        val url = buildDavUrl(baseUrl, relPath, false)
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .put(payload.toRequestBody(BIN_TYPE))
+                .header("Authorization", auth)
+                .build()
+            client.newCall(req).execute().use { res ->
+                val ok = res.isSuccessful
+                if (ok) {
+                    val cf = cacheFileFor(cacheDir, relPath)
+                    cf.parentFile?.mkdirs()
+                    cf.writeBytes(plainBytes)
+                }
+                ok
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun davGet(
+        baseUrl: String,
+        relPath: String,
+        user: String,
+        pass: String,
+        encPass: String,
+        cacheDir: File,
+        forceNetwork: Boolean = false
+    ): ByteArray? {
+        val cf = cacheFileFor(cacheDir, relPath)
+        if (!forceNetwork && cf.exists() && cf.length() > 0) {
+            return cf.readBytes()
+        }
+
+        val auth = Credentials.basic(user, pass)
+        val url = buildDavUrl(baseUrl, relPath, false)
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("Authorization", auth)
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) {
+                    if (forceNetwork && cf.exists()) return cf.readBytes()
+                    return null
+                }
+                val raw = res.body?.bytes() ?: return null
+                val plain = if (isEncryptedPayload(raw)) {
+                    if (encPass.isBlank()) return null
+                    decryptBytes(raw, encPass)
+                } else raw
+
+                cf.parentFile?.mkdirs()
+                cf.writeBytes(plain)
+                plain
+            }
+        } catch (_: Exception) {
+            if (cf.exists()) cf.readBytes() else null
+        }
+    }
+
+    fun davDelete(
+        baseUrl: String,
+        relPath: String,
+        user: String,
+        pass: String,
+        cacheDir: File
+    ) {
+        cacheFileFor(cacheDir, relPath).delete()
+        val auth = Credentials.basic(user, pass)
+        val url = buildDavUrl(baseUrl, relPath, false)
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .delete()
+                .header("Authorization", auth)
+                .build()
+            client.newCall(req).execute().close()
+        } catch (_: Exception) {}
+    }
+
+    fun davListDir(baseUrl: String, relDir: String, user: String, pass: String): List<DavEntry> {
+        val auth = Credentials.basic(user, pass)
+        val dirUrl = buildDavUrl(baseUrl, relDir, true)
+        return try {
+            val req = Request.Builder()
+                .url(dirUrl)
+                .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_TYPE))
+                .header("Authorization", auth)
+                .header("Depth", "1")
+                .build()
+            val xml = client.newCall(req).execute().use { res ->
+                if (res.code !in listOf(200, 207)) return emptyList()
+                res.body?.string() ?: return emptyList()
+            }
+            parsePropfind(xml, dirUrl)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun parsePropfind(xml: String, requestedDirUrl: String): List<DavEntry> {
+        val out = mutableListOf<DavEntry>()
+        val targetPath = URLDecoder.decode(URL(requestedDirUrl).path, "UTF-8").trimEnd('/')
+
+        val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+        val parser = factory.newPullParser().apply { setInput(StringReader(xml)) }
+
+        var href = ""
+        var isCollection = false
+        var inHref = false
+        var inResType = false
+
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    when (parser.name.lowercase()) {
+                        "response" -> { href = ""; isCollection = false }
+                        "href" -> inHref = true
+                        "resourcetype" -> inResType = true
+                        "collection" -> if (inResType) isCollection = true
+                    }
+                }
+                XmlPullParser.TEXT -> if (inHref) href += parser.text
+                XmlPullParser.END_TAG -> {
+                    when (parser.name.lowercase()) {
+                        "href" -> inHref = false
+                        "resourcetype" -> inResType = false
+                        "response" -> {
+                            val rawPath = if (href.startsWith("http", true)) URI(href).rawPath else href
+                            val decoded = URLDecoder.decode(rawPath, "UTF-8").trimEnd('/')
+                            if (decoded.isNotEmpty() && decoded != targetPath) {
+                                val name = decoded.substringAfterLast('/')
+                                if (name.isNotBlank() && name != ".nomedia") {
+                                    out.add(DavEntry(name, isCollection))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return out
+    }
+
+    /* =========================================================
+       SINGLE-FILE ENCRYPTED BACKUP (.tvault)
+       ========================================================= */
+    fun uploadBackupFile(
+        backupUrl: String,
         username: String,
         appPassword: String,
         encPassword: String,
@@ -60,48 +348,39 @@ object CloudSyncHelper {
     ): Result<Unit> {
         return try {
             val payload = encryptBytes(plainData, encPassword)
-            val auth = Base64.encodeToString("$username:$appPassword".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            val conn = (URL(fileUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "PUT"
-                doOutput = true
-                connectTimeout = 20_000
-                readTimeout = 60_000
-                setRequestProperty("Authorization", "Basic $auth")
-                setRequestProperty("Content-Type", "application/octet-stream")
-                setFixedLengthStreamingMode(payload.size)
+            val auth = Credentials.basic(username, appPassword)
+            val req = Request.Builder()
+                .url(backupUrl)
+                .put(payload.toRequestBody(BIN_TYPE))
+                .header("Authorization", auth)
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (res.isSuccessful) Result.success(Unit)
+                else Result.failure(Exception("Server membalas HTTP ${res.code}"))
             }
-            conn.outputStream.use { it.write(payload) }
-            val code = conn.responseCode
-            conn.disconnect()
-            if (code in 200..299) Result.success(Unit)
-            else Result.failure(Exception("Server membalas HTTP $code"))
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
-    fun downloadWebDav(
-        fileUrl: String,
+    fun downloadBackupFile(
+        backupUrl: String,
         username: String,
         appPassword: String,
         encPassword: String
     ): Result<ByteArray> {
         return try {
-            val auth = Base64.encodeToString("$username:$appPassword".toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            val conn = (URL(fileUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 20_000
-                readTimeout = 60_000
-                setRequestProperty("Authorization", "Basic $auth")
+            val auth = Credentials.basic(username, appPassword)
+            val req = Request.Builder()
+                .url(backupUrl)
+                .get()
+                .header("Authorization", auth)
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return Result.failure(Exception("Server membalas HTTP ${res.code}"))
+                val raw = res.body?.bytes() ?: return Result.failure(Exception("File kosong"))
+                Result.success(decryptBytes(raw, encPassword))
             }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                conn.disconnect()
-                return Result.failure(Exception("Server membalas HTTP $code"))
-            }
-            val raw = conn.inputStream.use { it.readBytes() }
-            conn.disconnect()
-            Result.success(decryptBytes(raw, encPassword))
         } catch (e: Exception) {
             Result.failure(e)
         }
