@@ -15,6 +15,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -35,6 +36,8 @@ object CloudSyncHelper {
     private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
     private val XML_TYPE = "application/xml; charset=utf-8".toMediaType()
     private val BIN_TYPE = "application/octet-stream".toMediaType()
+
+    private val knownDirs = ConcurrentHashMap.newKeySet<String>()
 
     private const val PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>"""
@@ -97,6 +100,7 @@ object CloudSyncHelper {
     }
 
     fun clearCache(cacheDir: File): Int {
+        knownDirs.clear()
         val dir = File(cacheDir, "cloud_vfs")
         if (!dir.exists()) return 0
         var count = 0
@@ -113,18 +117,63 @@ object CloudSyncHelper {
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
-    /* =========================================================
-       WEBDAV VFS (STORAGE LANGSUNG DI CLOUD)
-       ========================================================= */
-    fun davMkcol(baseUrl: String, relDir: String, user: String, pass: String): Boolean {
+    fun davConnectAndVerify(baseUrl: String, user: String, pass: String): Result<Unit> {
+        knownDirs.clear()
         val auth = Credentials.basic(user, pass)
-        val segs = relDir.trim('/').split('/').filter { it.isNotEmpty() }
+        val rootUrl = buildDavUrl(baseUrl, "", true)
+        return try {
+            val mkReq = Request.Builder()
+                .url(rootUrl)
+                .method("MKCOL", EMPTY_BODY)
+                .header("Authorization", auth)
+                .build()
+            client.newCall(mkReq).execute().use { res ->
+                if (res.code in listOf(200, 201, 204, 301, 302, 405)) {
+                    knownDirs.add("")
+                    return Result.success(Unit)
+                }
+                if (res.code == 401 || res.code == 403) {
+                    return Result.failure(Exception("HTTP ${res.code} — Email atau App Password WebDAV salah"))
+                }
+            }
+            val pfReq = Request.Builder()
+                .url(rootUrl)
+                .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_TYPE))
+                .header("Authorization", auth)
+                .header("Depth", "0")
+                .build()
+            client.newCall(pfReq).execute().use { res ->
+                if (res.code in listOf(200, 207)) {
+                    knownDirs.add("")
+                    Result.success(Unit)
+                } else {
+                    Result.failure(Exception("HTTP ${res.code} — Pastikan URL WebDAV benar"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun davMkcol(baseUrl: String, relDir: String, user: String, pass: String): Boolean {
+        val cleanDir = relDir.trim('/')
+        if (cleanDir.isNotEmpty() && knownDirs.contains(cleanDir)) return true
+
+        val auth = Credentials.basic(user, pass)
+        if (!knownDirs.contains("")) {
+            if (mkcolSingle(buildDavUrl(baseUrl, "", true), auth)) knownDirs.add("")
+        }
+        val segs = cleanDir.split('/').filter { it.isNotEmpty() }
         var curRel = ""
-        // Pastikan folder induk utama ada dulu
-        if (!mkcolSingle(buildDavUrl(baseUrl, "", true), auth)) return false
         for (s in segs) {
             curRel = if (curRel.isEmpty()) s else "$curRel/$s"
-            if (!mkcolSingle(buildDavUrl(baseUrl, curRel, true), auth)) return false
+            if (!knownDirs.contains(curRel)) {
+                if (mkcolSingle(buildDavUrl(baseUrl, curRel, true), auth)) {
+                    knownDirs.add(curRel)
+                } else {
+                    return false
+                }
+            }
         }
         return true
     }
@@ -152,12 +201,21 @@ object CloudSyncHelper {
         pass: String,
         cacheDir: File
     ): Boolean {
-        if (!expectDir) {
-            val cf = cacheFileFor(cacheDir, relPath)
+        val clean = relPath.trim('/')
+        if (expectDir) {
+            if (clean.isEmpty() || knownDirs.contains(clean)) return true
+            val cfDir = cacheFileFor(cacheDir, clean)
+            if (cfDir.exists() && cfDir.isDirectory) {
+                knownDirs.add(clean)
+                return true
+            }
+        } else {
+            val cf = cacheFileFor(cacheDir, clean)
             if (cf.exists() && cf.length() > 0) return true
         }
+
         val auth = Credentials.basic(user, pass)
-        val url = buildDavUrl(baseUrl, relPath, expectDir)
+        val url = buildDavUrl(baseUrl, clean, expectDir)
         return try {
             val req = Request.Builder()
                 .url(url)
@@ -166,7 +224,9 @@ object CloudSyncHelper {
                 .header("Depth", "0")
                 .build()
             client.newCall(req).execute().use { res ->
-                res.code in listOf(200, 207)
+                val ok = res.code in listOf(200, 207)
+                if (ok && expectDir) knownDirs.add(clean)
+                ok
             }
         } catch (_: Exception) {
             false
@@ -336,9 +396,6 @@ object CloudSyncHelper {
         return out
     }
 
-    /* =========================================================
-       SINGLE-FILE ENCRYPTED BACKUP (.tvault)
-       ========================================================= */
     fun uploadBackupFile(
         backupUrl: String,
         username: String,
