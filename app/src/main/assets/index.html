@@ -4,6 +4,8 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Prompt Vault · Tensor.Art</title>
+<link rel="manifest" href="./manifest.json" />
+<meta name="theme-color" content="#0a0d16" />
 <style>
   :root{
     --bg:#0a0d16;--panel:#121824;--panel-2:#192132;--line:#232e46;
@@ -2945,5 +2947,7 @@ document.addEventListener('keydown', e => {
 })();
 </script>
 <script src="./web_addon.js"></script>
+<script src="./vault_plus.js"></script>
+<script>if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('./sw.js').catch(()=>{});</script>
 </body>
 </html>
